@@ -39,19 +39,35 @@ export async function loadSkills(skillsDir) {
     throw new Error(`skills directory not found: ${skillsDir}`);
   }
 
-  const entries = await fsp.readdir(skillsDir, { withFileTypes: true });
-  const slugs = entries
+  const directories = async (root) => (await fsp.readdir(root, { withFileTypes: true }))
     .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !e.name.startsWith('_'))
-    .map((e) => e.name)
-    .sort();
+    .map((e) => path.join(root, e.name));
+  const candidates = await directories(skillsDir);
+
+  // Only explicitly published built-ins share their source with the registry.
+  // Never descend into a skill's scripts, examples or nested references.
+  const builtins = path.join(skillsDir, '..', 'builtin_skills');
+  if (path.basename(skillsDir) === 'skills' && fs.existsSync(builtins)) {
+    for (const group of await directories(builtins)) {
+      for (const dir of await directories(group)) {
+        if (fs.existsSync(path.join(dir, 'mirahub.yaml'))) candidates.push(dir);
+      }
+    }
+  }
 
   /** @type {SkillRecord[]} */
   const records = [];
   /** @type {string[]} */
   const errors = [];
 
-  for (const slug of slugs) {
-    const dir = path.join(skillsDir, slug);
+  const seen = new Set();
+  for (const dir of candidates.sort()) {
+    const slug = path.basename(dir);
+    if (seen.has(slug)) {
+      errors.push(`[${slug}] duplicate skill slug across registry sources`);
+      continue;
+    }
+    seen.add(slug);
     try {
       records.push(await loadOne(dir, slug));
     } catch (err) {
@@ -62,7 +78,7 @@ export async function loadSkills(skillsDir) {
   if (errors.length > 0) {
     throw new AggregateValidationError(errors);
   }
-  return records;
+  return records.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
 }
 
 export class AggregateValidationError extends Error {
@@ -182,7 +198,7 @@ async function listFiles(dir) {
     const abs = path.join(dir, rel);
     const entries = await fsp.readdir(abs, { withFileTypes: true });
     for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
+      if (e.name.startsWith('.') || e.name === '__pycache__' || e.name.endsWith('.pyc')) continue;
       const next = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) await walk(next);
       else if (e.isFile()) out.push(next);
